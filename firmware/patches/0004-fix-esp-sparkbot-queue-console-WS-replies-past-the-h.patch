@@ -1,0 +1,131 @@
+From a0cb9a3c9ce86ac8eef830cc28a4d8ff0fcee3c9 Mon Sep 17 00:00:00 2001
+From: gantanhao8 <1162006496@qq.com>
+Date: Mon, 14 Dec 2026 10:03:43 +0800
+Subject: [PATCH 4/6] fix(esp-sparkbot): queue console WS replies past the
+ handler lifetime
+
+tools/call is executed via Application::Schedule, so a tool's reply can
+fire after the HTTP handler has returned, when the captured httpd_req_t
+is no longer valid - quick tools happened to answer in time, motion and
+photo tools silently lost their replies. Replies are now copied into a
+malloc'd job and handed to httpd_queue_work, which sends them from the
+HTTP server's own worker with httpd_ws_send_frame_async to the socket
+fd captured at dispatch time. Static handlers reach the server handle
+through a singleton instance pointer.
+---
+ .../esp-sparkbot/web_control_console.cc       | 65 +++++++++++++++----
+ .../esp-sparkbot/web_control_console.h        |  3 +-
+ 2 files changed, 55 insertions(+), 13 deletions(-)
+
+diff --git a/main/boards/espressif/esp-sparkbot/web_control_console.cc b/main/boards/espressif/esp-sparkbot/web_control_console.cc
+index aa4eb1b..e2ea7ef 100644
+--- a/main/boards/espressif/esp-sparkbot/web_control_console.cc
++++ b/main/boards/espressif/esp-sparkbot/web_control_console.cc
+@@ -101,9 +101,14 @@ connect();
+ 
+ static const char* TAG = "WebConsole";
+ 
+-WebControlConsole::WebControlConsole() = default;
++WebControlConsole* WebControlConsole::instance_ = nullptr;
+ 
+-WebControlConsole::~WebControlConsole() { Stop(); }
++WebControlConsole::WebControlConsole() { instance_ = this; }
++
++WebControlConsole::~WebControlConsole() {
++    Stop();
++    instance_ = nullptr;
++}
+ 
+ namespace {
+ 
+@@ -201,22 +206,58 @@ esp_err_t WebControlConsole::WsHandler(httpd_req_t* req) {
+     if (root == nullptr) {
+         return ESP_OK;
+     }
+-    // Accept both {"type":"mcp","payload":{...}} and a bare MCP request. The
+-    // response sender is invoked synchronously inside ParseMessage, so using
+-    // the request handle here is safe.
++    // Accept both {"type":"mcp","payload":{...}} and a bare MCP request.
+     cJSON* payload = root;
+     cJSON* type = cJSON_GetObjectItem(root, "type");
+     if (cJSON_IsString(type) && strcmp(type->valuestring, "mcp") == 0) {
+         payload = cJSON_GetObjectItem(root, "payload");
+     }
+     if (payload != nullptr && cJSON_IsObject(payload)) {
+-        auto sender = [req](const std::string& response) {
+-            httpd_ws_frame_t out = {};
+-            out.type = HTTPD_WS_TYPE_TEXT;
+-            out.payload = reinterpret_cast<uint8_t*>(const_cast<char*>(response.c_str()));
+-            out.len = response.size();
+-            out.final = true;
+-            httpd_ws_send_frame(req, &out);
++        // tools/call is executed by Application::Schedule, so the reply can
++        // arrive after this handler has returned - by which point the raw
++        // req/socket is no longer valid for a direct send. Every reply is
++        // therefore queued back onto the HTTP server's own worker (the
++        // pattern otto-robot's broadcast path uses) and sent from there to
++        // the socket fd captured at dispatch time.
++        struct SendJob {
++            httpd_handle_t server;
++            int fd;
++            char* payload;
++            size_t len;
++        };
++        auto sender = [server = instance_->server_,
++                       fd = httpd_req_to_sockfd(req)](const std::string& response) {
++            SendJob* job = static_cast<SendJob*>(malloc(sizeof(SendJob)));
++            if (job == nullptr) {
++                return;
++            }
++            job->server = server;
++            job->fd = fd;
++            job->len = response.size();
++            job->payload = static_cast<char*>(malloc(job->len + 1));
++            if (job->payload == nullptr) {
++                free(job);
++                return;
++            }
++            memcpy(job->payload, response.c_str(), job->len);
++            job->payload[job->len] = '\0';
++            if (httpd_queue_work(
++                    server,
++                    [](void* arg) {
++                        SendJob* job = static_cast<SendJob*>(arg);
++                        httpd_ws_frame_t out = {};
++                        out.type = HTTPD_WS_TYPE_TEXT;
++                        out.payload = reinterpret_cast<uint8_t*>(job->payload);
++                        out.len = job->len;
++                        out.final = true;
++                        httpd_ws_send_frame_async(job->server, job->fd, &out);
++                        free(job->payload);
++                        free(job);
++                    },
++                    job) != ESP_OK) {
++                free(job->payload);
++                free(job);
++            }
+         };
+         McpServer::GetInstance().ParseMessage(payload, sender);
+     }
+diff --git a/main/boards/espressif/esp-sparkbot/web_control_console.h b/main/boards/espressif/esp-sparkbot/web_control_console.h
+index 4fd3f95..fd3fbf6 100644
+--- a/main/boards/espressif/esp-sparkbot/web_control_console.h
++++ b/main/boards/espressif/esp-sparkbot/web_control_console.h
+@@ -29,12 +29,13 @@ public:
+ 
+ private:
+     httpd_handle_t server_ = nullptr;
+-    int active_ws_fd_ = -1;  // console is single-client: last handshake wins
+ 
+     static esp_err_t PageHandler(httpd_req_t* req);
+     static esp_err_t SnapshotHandler(httpd_req_t* req);
+     static esp_err_t StreamHandler(httpd_req_t* req);
+     static esp_err_t WsHandler(httpd_req_t* req);
++
++    static WebControlConsole* instance_;  // handlers are static; this is how they reach us
+ };
+ 
+ #endif  // WEB_CONTROL_CONSOLE_H
+-- 
+2.55.0.windows.3
+

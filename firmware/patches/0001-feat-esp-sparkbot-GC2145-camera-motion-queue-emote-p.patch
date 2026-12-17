@@ -1,0 +1,1184 @@
+From e7e6381647399adcc0606eacd4a4e8e62c19dc35 Mon Sep 17 00:00:00 2001
+From: gantanhao8 <1162006496@qq.com>
+Date: Wed, 9 Dec 2026 19:05:20 +0800
+Subject: [PATCH 1/6] feat(esp-sparkbot): GC2145 camera, motion queue, emote
+ photo preview
+
+SparkBot desktop-robot custom firmware (verified on hardware as v5-v9):
+
+- Register take_photo unconditionally: it was hidden behind HAVE_LVGL in
+  mcp_tools.cc, so emote-display builds silently had no camera tool
+- Enable the GC2145 DVP camera (not the official OV2640): driver in
+  config.json, XCLK 16->20 MHz in config.h, RGB565_BE_800X600_20FPS,
+  endianness swap on; I2C bus-scan diagnostic at boot (ES8311/GC2145/IMU)
+- Photo preview on the emote display: crop the central 600x600 square
+  (the scaler has no source stride, so sub-region input tripled rows),
+  scale to 240x240, byte-swap back to big-endian for the panel; the
+  photo hides face/subtitles for 5 s then auto-releases
+- Chassis motion queue task (sparkbot_motion): forward/back/left/right
+  with 1-10 s duration, re-sent every 200 ms (base stops after 0.5 s of
+  silence), new self.chassis.stop tool; queued actions no longer
+  overwrite each other
+- Flush bookkeeping (count + timestamp) so a board can detect a wedged
+  display; SetEmotion now reports emote_set_anim_emoji failures
+- 240x240 emote asset pack: multiline subtitles (216x78 label wrap),
+  60x28 listen icon moved onto the status bar
+---
+ main/CMakeLists.txt                           |  45 ++++
+ main/Kconfig.projbuild                        |   3 +-
+ .../esp-sparkbot/assets/240_240/emote.json    |  22 ++
+ .../esp-sparkbot/assets/240_240/layout.json   | 114 ++++++++++
+ .../assets/240_240/pack_config.json           |   5 +
+ main/boards/espressif/esp-sparkbot/config.h   |   2 +-
+ .../boards/espressif/esp-sparkbot/config.json |   8 +-
+ .../espressif/esp-sparkbot/emoji/listen.eaf   | Bin 0 -> 101938 bytes
+ .../esp-sparkbot/esp_sparkbot_board.cc        | 193 +++++++++++++---
+ main/display/emote_display.cc                 | 212 +++++++++++++++++-
+ main/display/emote_display.h                  |  15 ++
+ main/mcp_tools.cc                             |   3 +-
+ 12 files changed, 588 insertions(+), 34 deletions(-)
+ create mode 100644 main/boards/espressif/esp-sparkbot/assets/240_240/emote.json
+ create mode 100644 main/boards/espressif/esp-sparkbot/assets/240_240/layout.json
+ create mode 100644 main/boards/espressif/esp-sparkbot/assets/240_240/pack_config.json
+ create mode 100644 main/boards/espressif/esp-sparkbot/emoji/listen.eaf
+
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 4b29ba8..ab7691e 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -341,6 +341,9 @@ elseif(CONFIG_BOARD_TYPE_ESP_SPARKBOT)
+     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
+     set(BUILTIN_ICON_FONT font_material_symbols_20_4)
+     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
++    set(EMOTE_RESOLUTION "240_240")
++    set(ESP_SPARKBOT_ASSETS_STAGING "${CMAKE_BINARY_DIR}/esp-sparkbot-assets")
++    set(EMOTE_EXTERNAL_PATH "${ESP_SPARKBOT_ASSETS_STAGING}")
+ elseif(CONFIG_BOARD_TYPE_ESP_SPOT_S3)
+     set(BOARD_DIR "espressif/esp-spot")
+ elseif(CONFIG_BOARD_TYPE_ESP_SPOT_C5)
+@@ -1350,6 +1353,48 @@ if(CONFIG_BOARD_TYPE_ESP_VOCAT OR CONFIG_BOARD_TYPE_CYBERAI_VOCAT_V2_0 OR CONFIG
+     endif()
+ endif()
+ 
++if(CONFIG_BOARD_TYPE_ESP_SPARKBOT AND CONFIG_USE_EMOTE_MESSAGE_STYLE)
++    find_component_by_pattern("esp_emote_assets" EMOTE_ASSETS_COMPONENT SPARKBOT_EMOTE_ASSETS_PATH)
++    if(SPARKBOT_EMOTE_ASSETS_PATH)
++        file(REMOVE_RECURSE "${ESP_SPARKBOT_ASSETS_STAGING}")
++        file(REMOVE
++            "${CMAKE_BINARY_DIR}/expression_assets.bin"
++            "${CMAKE_BINARY_DIR}/expression_assets.bin.validated"
++        )
++        set(SPARKBOT_EMOTE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/boards/espressif/esp-sparkbot/assets/240_240")
++        set(SPARKBOT_COLLECTION "${ESP_SPARKBOT_ASSETS_STAGING}/emoji_sparkbot_240")
++        file(MAKE_DIRECTORY "${ESP_SPARKBOT_ASSETS_STAGING}/240_240" "${SPARKBOT_COLLECTION}")
++        # Placeholder face: the official pack ships 62x80 and 125x160 eyes only, and two
++        # mirrored 125px eyes overflow a 240px panel. Take the complete large icon set
++        # (small lacks icon_tips and the battery icons) with the small eye animations.
++        # The listening indicator is the board's own 60x28 re-encode of the large one:
++        # the official sizes are 100x46 (covers the first subtitle line) and 32x15.
++        # Each file is copied once: file(COPY) keeps an existing destination whose
++        # timestamp is not older than the source, so overlaying the collections fails.
++        set(SPARKBOT_BOARD_EMOJI "${CMAKE_CURRENT_SOURCE_DIR}/boards/espressif/esp-sparkbot/emoji")
++        file(GLOB SPARKBOT_OFFICIAL_FILES LIST_DIRECTORIES false
++            "${SPARKBOT_EMOTE_ASSETS_PATH}/emoji_large/*.bin"
++            "${SPARKBOT_EMOTE_ASSETS_PATH}/emoji_small/*.eaf")
++        list(FILTER SPARKBOT_OFFICIAL_FILES EXCLUDE REGEX "listen\\.eaf$")
++        file(GLOB SPARKBOT_BOARD_FILES LIST_DIRECTORIES false "${SPARKBOT_BOARD_EMOJI}/*")
++        file(COPY ${SPARKBOT_OFFICIAL_FILES} ${SPARKBOT_BOARD_FILES}
++             DESTINATION "${SPARKBOT_COLLECTION}")
++        # Staged as config.json: build.py treats any config.json under main/boards as a board.
++        configure_file("${SPARKBOT_EMOTE_SRC}/pack_config.json"
++                       "${ESP_SPARKBOT_ASSETS_STAGING}/240_240/config.json" COPYONLY)
++        file(COPY "${SPARKBOT_EMOTE_SRC}/emote.json" "${SPARKBOT_EMOTE_SRC}/layout.json"
++             DESTINATION "${ESP_SPARKBOT_ASSETS_STAGING}/240_240")
++        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
++            "${SPARKBOT_EMOTE_SRC}/pack_config.json"
++            "${SPARKBOT_EMOTE_SRC}/emote.json"
++            "${SPARKBOT_EMOTE_SRC}/layout.json"
++            "${SPARKBOT_BOARD_EMOJI}"
++        )
++    else()
++        message(WARNING "esp_emote_assets component not found; ESP-SparkBot custom emotes will be skipped")
++    endif()
++endif()
++
+ if(CONFIG_BOARD_TYPE_ESP_HI)
+ # Pin AAF assets to a fixed image_player commit so builds stay reproducible.
+ # Only pack AAF files referenced by emoji_display.cc — the full test_8bit set
+diff --git a/main/Kconfig.projbuild b/main/Kconfig.projbuild
+index ae0d435..5b15de4 100644
+--- a/main/Kconfig.projbuild
++++ b/main/Kconfig.projbuild
+@@ -964,7 +964,8 @@ choice DISPLAY_STYLE
+         depends on BOARD_TYPE_ESP32_S3_BOX || BOARD_TYPE_ESP32_S3_BOX_3 \
+             || BOARD_TYPE_ESP_VOCAT || BOARD_TYPE_CYBERAI_VOCAT_V2_0 || BOARD_TYPE_CYBERAI_VOCAT_V2_1 \
+             || BOARD_TYPE_LICHUANG_DEV_S3 || BOARD_TYPE_RYMCU_BIGSMART \
+-            || BOARD_TYPE_ESP_SENSAIRSHUTTLE || BOARD_TYPE_STACKCHAN
++            || BOARD_TYPE_ESP_SENSAIRSHUTTLE || BOARD_TYPE_STACKCHAN \
++            || BOARD_TYPE_ESP_SPARKBOT
+ endchoice
+ 
+ config JC4827W543_EXTERNAL_AMP
+diff --git a/main/boards/espressif/esp-sparkbot/assets/240_240/emote.json b/main/boards/espressif/esp-sparkbot/assets/240_240/emote.json
+new file mode 100644
+index 0000000..abc11c8
+--- /dev/null
++++ b/main/boards/espressif/esp-sparkbot/assets/240_240/emote.json
+@@ -0,0 +1,22 @@
++[
++    {"emote": "happy",       "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "laughing",    "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "funny",       "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "loving",      "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "embarrassed", "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "confident",   "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "delicious",   "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "sad",         "src": "Sad.eaf",       "loop": true,  "fps": 20},
++    {"emote": "crying",      "src": "cry.eaf",       "loop": true,  "fps": 20},
++    {"emote": "sleepy",      "src": "sleep.eaf",     "loop": true,  "fps": 20},
++    {"emote": "silly",       "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "angry",       "src": "angry.eaf",     "loop": true,  "fps": 20},
++    {"emote": "surprised",   "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "shocked",     "src": "shocked.eaf",   "loop": true,  "fps": 20},
++    {"emote": "thinking",    "src": "confused.eaf",  "loop": true,  "fps": 20},
++    {"emote": "winking",     "src": "neutral.eaf",   "loop": true,  "fps": 20},
++    {"emote": "relaxed",     "src": "Happy.eaf",     "loop": true,  "fps": 20},
++    {"emote": "confused",    "src": "confused.eaf",  "loop": true,  "fps": 20},
++    {"emote": "neutral",     "src": "winking.eaf",   "loop": false, "fps": 20},
++    {"emote": "idle",        "src": "neutral.eaf",   "loop": false, "fps": 20}
++]
+diff --git a/main/boards/espressif/esp-sparkbot/assets/240_240/layout.json b/main/boards/espressif/esp-sparkbot/assets/240_240/layout.json
+new file mode 100644
+index 0000000..7c27b89
+--- /dev/null
++++ b/main/boards/espressif/esp-sparkbot/assets/240_240/layout.json
+@@ -0,0 +1,114 @@
++[
++  {
++    "type": "anim",
++    "name": "eye_anim",
++    "align": "GFX_ALIGN_LEFT_MID",
++    "x": 45,
++    "y": 50,
++    "anim": {
++      "mirror": "auto"
++    }
++  },
++  {
++    "type": "anim",
++    "name": "emerg_dlg",
++    "align": "GFX_ALIGN_LEFT_MID",
++    "x": 45,
++    "y": 50,
++    "anim": {
++      "mirror": "auto"
++    }
++  },
++  {
++    "type": "image",
++    "name": "status_icon",
++    "align": "GFX_ALIGN_TOP_MID",
++    "x": -93,
++    "y": 6
++  },
++  {
++    "type": "image",
++    "name": "charge_icon",
++    "align": "GFX_ALIGN_TOP_MID",
++    "x": -63,
++    "y": 16
++  },
++  {
++    "type": "label",
++    "name": "battery_label",
++    "align": "GFX_ALIGN_TOP_MID",
++    "x": -95,
++    "y": 19,
++    "width": 30,
++    "height": 20,
++    "label": {
++      "color": 16777215,
++      "text_align": "GFX_TEXT_ALIGN_CENTER",
++      "long_mode": {
++        "type": "GFX_LABEL_LONG_SCROLL",
++        "loop": true,
++        "speed": 10
++      }
++    }
++  },
++  {
++    "type": "label",
++    "name": "toast_label",
++    "align": "GFX_ALIGN_TOP_MID",
++    "x": 0,
++    "y": 42,
++    "width": 216,
++    "height": 78,
++    "label": {
++      "color": 16777215,
++      "text_align": "GFX_TEXT_ALIGN_CENTER",
++      "long_mode": {
++        "type": "GFX_LABEL_LONG_WRAP"
++      }
++    }
++  },
++  {
++    "type": "label",
++    "name": "clock_label",
++    "align": "GFX_ALIGN_TOP_MID",
++    "x": 0,
++    "y": 6,
++    "width": 70,
++    "height": 30,
++    "label": {
++      "color": 16777215,
++      "text_align": "GFX_TEXT_ALIGN_CENTER",
++      "long_mode": {
++        "type": "GFX_LABEL_LONG_CLIP"
++      }
++    }
++  },
++  {
++    "type": "anim",
++    "name": "listen_anim",
++    "align": "GFX_ALIGN_TOP_MID",
++    "x": 0,
++    "y": 7,
++    "anim": {
++      "mirror": "false"
++    }
++  },
++  {
++    "type": "timer",
++    "name": "clock_timer",
++    "timer": {
++      "period": 1000,
++      "repeat_count": -1
++    }
++  },
++  {
++    "type": "qrcode",
++    "name": "qrcode",
++    "align": "GFX_ALIGN_CENTER",
++    "x": 0,
++    "y": 10,
++    "qrcode": {
++      "size": 140
++    }
++  }
++]
+diff --git a/main/boards/espressif/esp-sparkbot/assets/240_240/pack_config.json b/main/boards/espressif/esp-sparkbot/assets/240_240/pack_config.json
+new file mode 100644
+index 0000000..66cb8f7
+--- /dev/null
++++ b/main/boards/espressif/esp-sparkbot/assets/240_240/pack_config.json
+@@ -0,0 +1,5 @@
++{
++    "text_font": "font_puhui_common_20_4",
++    "emoji_collection": "emoji_sparkbot_240",
++    "wakenet_model": "srmodels.bin"
++}
+diff --git a/main/boards/espressif/esp-sparkbot/config.h b/main/boards/espressif/esp-sparkbot/config.h
+index 3c6e6f2..8d7d771 100644
+--- a/main/boards/espressif/esp-sparkbot/config.h
++++ b/main/boards/espressif/esp-sparkbot/config.h
+@@ -89,7 +89,7 @@ typedef enum {
+ #define SPARKBOT_CAMERA_VSYNC     (GPIO_NUM_6)
+ #define SPARKBOT_CAMERA_HSYNC     (GPIO_NUM_7)
+ 
+-#define SPARKBOT_CAMERA_XCLK_FREQ (16000000)
++#define SPARKBOT_CAMERA_XCLK_FREQ (20000000)
+ #define SPARKBOT_LEDC_TIMER       (LEDC_TIMER_0)
+ #define SPARKBOT_LEDC_CHANNEL     (LEDC_CHANNEL_0)
+ 
+diff --git a/main/boards/espressif/esp-sparkbot/config.json b/main/boards/espressif/esp-sparkbot/config.json
+index 6cc47c9..eef92ae 100644
+--- a/main/boards/espressif/esp-sparkbot/config.json
++++ b/main/boards/espressif/esp-sparkbot/config.json
+@@ -8,7 +8,13 @@
+             "sdkconfig_append": [
+                 "CONFIG_CAMERA_OV2640=y",
+                 "CONFIG_CAMERA_OV2640_AUTO_DETECT_DVP_INTERFACE_SENSOR=y",
+-                "CONFIG_CAMERA_OV2640_DVP_YUV422_240X240_25FPS=y"
++                "CONFIG_CAMERA_OV2640_DVP_YUV422_240X240_25FPS=y",
++                "CONFIG_CAMERA_GC2145=y",
++                "CONFIG_CAMERA_GC2145_AUTO_DETECT_DVP_INTERFACE_SENSOR=y",
++                "CONFIG_CAMERA_GC2145_DVP_RGB565_BE_800X600_20FPS=y",
++                "CONFIG_CAMERA_GC2145_DVP_DEFAULT_FMT_RGB565_BE_800X600_20FPS=y",
++                "CONFIG_XIAOZHI_ENABLE_CAMERA_ENDIANNESS_SWAP=y",
++                "CONFIG_MMAP_FILE_NAME_LENGTH=32"
+             ]
+         }
+     ]
+diff --git a/main/boards/espressif/esp-sparkbot/emoji/listen.eaf b/main/boards/espressif/esp-sparkbot/emoji/listen.eaf
+new file mode 100644
+index 0000000000000000000000000000000000000000..438c9992d7dc0e0ab4996b31e8d14768fd3d623d
+GIT binary patch
+literal 101938
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/main/boards/espressif/esp-sparkbot/esp_sparkbot_board.cc b/main/boards/espressif/esp-sparkbot/esp_sparkbot_board.cc
+index c7c4289..306bc9f 100644
+--- a/main/boards/espressif/esp-sparkbot/esp_sparkbot_board.cc
++++ b/main/boards/espressif/esp-sparkbot/esp_sparkbot_board.cc
+@@ -2,6 +2,7 @@
+ #include "button.h"
+ #include "codecs/es8311_audio_codec.h"
+ #include "config.h"
++#include "display/emote_display.h"
+ #include "display/lcd_display.h"
+ #include "mcp_server.h"
+ #include "settings.h"
+@@ -12,7 +13,13 @@
+ #include <driver/uart.h>
+ #include <esp_lcd_panel_vendor.h>
+ #include <esp_log.h>
++#include <atomic>
+ #include <cstring>
++#include <string>
++
++#include <freertos/FreeRTOS.h>
++#include <freertos/queue.h>
++#include <freertos/task.h>
+ 
+ #include "esp_video.h"
+ 
+@@ -45,9 +52,26 @@ private:
+     i2c_master_bus_handle_t i2c_bus_;
+     Button boot_button_;
+     Display* display_;
+-    EspVideo* camera_;
++    EspVideo* camera_ = nullptr;
+     light_mode_t light_mode_ = LIGHT_MODE_ALWAYS_ON;
+ 
++    // Chassis actions run one after another on their own task: the model issues
++    // several tool calls within milliseconds, and each command used to overwrite
++    // the previous one before the chassis had moved.
++    struct MotionAction {
++        char command[12];
++        uint16_t duration_ms;
++        bool refresh;  // a movement stops by itself unless its command is repeated
++    };
++    static constexpr const char* kMoveStop = "x0.0 y0.0";
++    static constexpr uint16_t kMoveDefaultMs = 2000;
++    static constexpr uint16_t kDanceMs = 16000;  // a fixed routine that ignores the serial port
++    static constexpr uint32_t kMotionRefreshMs = 200;
++    static constexpr UBaseType_t kMotionQueueLength = 16;
++    QueueHandle_t motion_queue_ = nullptr;
++    std::atomic<uint32_t> motion_run_{0};  // bumping it cancels the action being run
++    std::atomic<bool> motion_dancing_{false};
++
+     void InitializeI2c() {
+         // Initialize I2C peripheral
+         i2c_master_bus_config_t i2c_bus_cfg = {
+@@ -117,9 +141,26 @@ private:
+         esp_lcd_panel_init(panel);
+         esp_lcd_panel_invert_color(panel, true);
+         esp_lcd_panel_disp_on_off(panel, true);
++#if CONFIG_USE_EMOTE_MESSAGE_STYLE
++        display_ = new emote::EmoteDisplay(panel, panel_io, DISPLAY_WIDTH, DISPLAY_HEIGHT);
++#else
+         display_ = new SpiLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                      DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X,
+                                      DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
++#endif
++    }
++
++    // Reports which devices answer on the shared I2C bus. The camera sensor is
++    // expected at 0x30, the audio codec at 0x18 and the IMU at 0x68/0x69; an
++    // empty scan means the bus is dead, a scan without 0x30 means the sensor is
++    // missing while the bus itself works.
++    void ProbeI2cBus() {
++        ESP_LOGW(TAG, "Scanning the shared I2C bus:");
++        for (uint16_t address = 0x08; address <= 0x77; address++) {
++            if (i2c_master_probe(i2c_bus_, address, 20) == ESP_OK) {
++                ESP_LOGW(TAG, "  device found at 0x%02X", address);
++            }
++        }
+     }
+ 
+     void InitializeCamera() {
+@@ -164,7 +205,26 @@ private:
+             .dvp = &dvp_config,
+         };
+ 
+-        camera_ = new EspVideo(video_config);
++        bool detected = false;
++        for (int attempt = 1; attempt <= 3 && !detected; attempt++) {
++            if (attempt > 1) {
++                vTaskDelay(pdMS_TO_TICKS(300));
++            }
++            delete camera_;  // safe on a partially initialized object and on nullptr
++            camera_ = new EspVideo(video_config);
++            // SetHMirror only succeeds when the sensor was detected; the real
++            // orientation is restored right after the loop.
++            detected = camera_->SetHMirror(false);
++            if (!detected) {
++                ESP_LOGW(TAG, "Camera not detected (attempt %d/3)", attempt);
++            }
++        }
++        if (!detected) {
++            ProbeI2cBus();
++            // Keep the unusable object so the photo tool still registers and
++            // reports an honest failure instead of the model inventing an answer.
++            return;
++        }
+ 
+         Settings settings("sparkbot", false);
+         // 考虑到部分复刻使用了不可动摄像头的设计，默认启用翻转
+@@ -203,6 +263,79 @@ private:
+         ESP_LOGI(TAG, "Sent command: %s", command_str);
+     }
+ 
++    void InitializeMotion() {
++        motion_queue_ = xQueueCreate(kMotionQueueLength, sizeof(MotionAction));
++        if (motion_queue_ == nullptr) {
++            ESP_LOGE(TAG, "Failed to create the motion queue");
++            return;
++        }
++        xTaskCreate(MotionTaskTrampoline, "sparkbot_motion", 4096, this, 3, nullptr);
++    }
++
++    void EnqueueMotion(const char* command, uint16_t duration_ms, bool refresh) {
++        MotionAction action = {};
++        strlcpy(action.command, command, sizeof(action.command));
++        action.duration_ms = duration_ms;
++        action.refresh = refresh;
++        if (motion_queue_ == nullptr || xQueueSend(motion_queue_, &action, 0) != pdTRUE) {
++            ESP_LOGW(TAG, "Motion queue unavailable, dropped %s", command);
++        }
++    }
++
++    unsigned WaitingMotions() {
++        return motion_queue_ != nullptr ? uxQueueMessagesWaiting(motion_queue_) : 0;
++    }
++
++    // Cancels queued actions and stops the running one. Returns whether a dance is
++    // in progress: the chassis only gives it up when its routine has ended.
++    bool StopMotion() {
++        motion_run_++;
++        if (motion_queue_ != nullptr) {
++            xQueueReset(motion_queue_);
++        }
++        return motion_dancing_.load();
++    }
++
++    static void MotionTaskTrampoline(void* arg) { static_cast<EspSparkBot*>(arg)->MotionTask(); }
++
++    void MotionTask() {
++        MotionAction action;
++        while (true) {
++            if (xQueueReceive(motion_queue_, &action, portMAX_DELAY) != pdTRUE) {
++                continue;
++            }
++            const uint32_t run = motion_run_.load();
++            int64_t remaining = action.duration_ms;
++            motion_dancing_.store(!action.refresh);
++            SendUartMessage(action.command);
++            // The chassis stops by itself after about half a second without a
++            // command, so a movement is repeated until its time is up.
++            while (motion_run_.load() == run && remaining > 0) {
++                vTaskDelay(pdMS_TO_TICKS(kMotionRefreshMs));
++                remaining -= kMotionRefreshMs;
++                if (action.refresh && motion_run_.load() == run && remaining > 0) {
++                    SendUartMessage(action.command);
++                }
++            }
++            motion_dancing_.store(false);
++            SendUartMessage(kMoveStop);
++        }
++    }
++
++    // Movement tools share one shape: an optional duration, queued in call order.
++    void AddMoveTool(const char* name, const char* description, const char* command) {
++        McpServer::GetInstance().AddTool(
++            name, description,
++            PropertyList({Property("duration", kPropertyTypeInteger, kMoveDefaultMs / 1000, 1, 10)}),
++            [this, command](const PropertyList& properties) -> ReturnValue {
++                int duration = properties["duration"].value<int>();
++                ESP_LOGI(TAG, "Queued %s for %d s, %u waiting", command, duration,
++                         WaitingMotions());
++                EnqueueMotion(command, duration * 1000, true);
++                return std::string("已加入执行队列，会按调用顺序依次执行");
++            });
++    }
++
+     void InitializeTools() {
+         auto& mcp_server = McpServer::GetInstance();
+         // 定义设备的属性
+@@ -215,35 +348,36 @@ private:
+                                }
+                            });
+ 
+-        mcp_server.AddTool("self.chassis.go_forward", "前进", PropertyList(),
+-                           [this](const PropertyList& properties) -> ReturnValue {
+-                               SendUartMessage("x0.0 y1.0");
+-                               return true;
+-                           });
+-
+-        mcp_server.AddTool("self.chassis.go_back", "后退", PropertyList(),
+-                           [this](const PropertyList& properties) -> ReturnValue {
+-                               SendUartMessage("x0.0 y-1.0");
+-                               return true;
+-                           });
+-
+-        mcp_server.AddTool("self.chassis.turn_left", "向左转", PropertyList(),
+-                           [this](const PropertyList& properties) -> ReturnValue {
+-                               SendUartMessage("x-1.0 y0.0");
+-                               return true;
+-                           });
+-
+-        mcp_server.AddTool("self.chassis.turn_right", "向右转", PropertyList(),
+-                           [this](const PropertyList& properties) -> ReturnValue {
+-                               SendUartMessage("x1.0 y0.0");
+-                               return true;
++        AddMoveTool("self.chassis.go_forward",
++                    "向前走。duration：走动的秒数，1 到 10，默认 2。动作会排队，按调用顺序依次执行。",
++                    "x0.0 y1.0");
++        AddMoveTool("self.chassis.go_back",
++                    "后退。duration：走动的秒数，1 到 10，默认 2。动作会排队，按调用顺序依次执行。",
++                    "x0.0 y-1.0");
++        AddMoveTool("self.chassis.turn_left",
++                    "原地向左转。duration：转动的秒数，1 到 10，默认 2，转一整圈要给更长的时间。"
++                    "动作会排队，按调用顺序依次执行。",
++                    "x-1.0 y0.0");
++        AddMoveTool("self.chassis.turn_right",
++                    "原地向右转。duration：转动的秒数，1 到 10，默认 2，转一整圈要给更长的时间。"
++                    "动作会排队，按调用顺序依次执行。",
++                    "x1.0 y0.0");
++
++        mcp_server.AddTool("self.chassis.dance", "跳一段约 16 秒的舞。开始后要等这段跳完才会停，"
++                           "也会排在之前的动作之后执行。",
++                           PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
++                               ESP_LOGI(TAG, "Queued dance, %u waiting", WaitingMotions());
++                               EnqueueMotion("d1", kDanceMs, false);
++                               light_mode_ = LIGHT_MODE_MAX;
++                               return std::string("已加入执行队列，会按调用顺序依次执行");
+                            });
+ 
+-        mcp_server.AddTool("self.chassis.dance", "跳舞", PropertyList(),
+-                           [this](const PropertyList& properties) -> ReturnValue {
+-                               SendUartMessage("d1");
+-                               light_mode_ = LIGHT_MODE_MAX;
+-                               return true;
++        mcp_server.AddTool("self.chassis.stop", "停止底盘：取消还没开始的动作并停下。正在跳舞时，"
++                           "要等这一段舞蹈结束才停。",
++                           PropertyList(), [this](const PropertyList& properties) -> ReturnValue {
++                               ESP_LOGI(TAG, "Stop requested");
++                               return std::string(StopMotion() ? "正在跳舞，会在这一段舞蹈结束后停下"
++                                                               : "已停止");
+                            });
+ 
+         mcp_server.AddTool("self.chassis.switch_light_mode", "打开灯光效果",
+@@ -287,6 +421,7 @@ public:
+         InitializeButtons();
+         InitializeCamera();
+         InitializeEchoUart();
++        InitializeMotion();
+         InitializeTools();
+         GetBacklight()->RestoreBrightness();
+     }
+diff --git a/main/display/emote_display.cc b/main/display/emote_display.cc
+index ced761f..24e5585 100644
+--- a/main/display/emote_display.cc
++++ b/main/display/emote_display.cc
+@@ -14,11 +14,15 @@
+ #include <time.h>
+ 
+ // ESP-IDF headers
++#include <esp_heap_caps.h>
+ #include <esp_lcd_panel_io.h>
+ #include <esp_log.h>
+ #include <esp_timer.h>
+ #include <lvgl.h>
+ 
++#include "esp_imgfx_crop.h"
++#include "esp_imgfx_scale.h"
++
+ // FreeRTOS headers
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/task.h>
+@@ -38,6 +42,10 @@ namespace emote {
+ 
+ static const char* TAG = "EmoteDisplay";
+ 
++// A photo covers the face and the subtitles this long before they come back.
++static constexpr int64_t kPreviewDurationUs = 5 * 1000 * 1000;
++static const char* kPreviewObject = "photo_preview";
++
+ // ============================================================================
+ // Forward Declarations
+ // ============================================================================
+@@ -166,7 +174,8 @@ static emote_handle_t InitializeEmote(const esp_lcd_panel_handle_t panel, const
+ 
+ EmoteDisplay::EmoteDisplay(const esp_lcd_panel_handle_t panel,
+                            const esp_lcd_panel_io_handle_t panel_io, const int width,
+-                           const int height) {
++                           const int height)
++    : width_(width), height_(height) {
+     emote_handle_ = InitializeEmote(panel, width, height);
+ 
+     const esp_lcd_panel_io_callbacks_t cbs = {
+@@ -176,6 +185,11 @@ EmoteDisplay::EmoteDisplay(const esp_lcd_panel_handle_t panel,
+ }
+ 
+ EmoteDisplay::~EmoteDisplay() {
++    if (preview_timer_ != nullptr) {
++        esp_timer_stop(preview_timer_);
++        esp_timer_delete(preview_timer_);
++        preview_timer_ = nullptr;
++    }
+     if (emote_handle_) {
+         emote_deinit(emote_handle_);
+         emote_handle_ = nullptr;
+@@ -258,6 +272,202 @@ void EmoteDisplay::SetPreviewImage(const void* image) {
+     }
+ }
+ 
++void EmoteDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
++    if (emote_handle_ == nullptr) {
++        return;
++    }
++    if (preview_timer_ == nullptr) {
++        const esp_timer_create_args_t timer_args = {
++            .callback = OnPreviewTimeout,
++            .arg = this,
++            .name = kPreviewObject,
++        };
++        if (esp_timer_create(&timer_args, &preview_timer_) != ESP_OK) {
++            ESP_LOGE(TAG, "Failed to create the photo preview timer");
++            return;
++        }
++    }
++    esp_timer_stop(preview_timer_);
++    preview_deadline_us_.store(0);
++
++    const lv_image_dsc_t* descriptor = image ? image->image_dsc() : nullptr;
++    if (descriptor == nullptr || descriptor->header.cf != LV_COLOR_FORMAT_RGB565) {
++        HidePreview();
++        return;
++    }
++    int photo_w = descriptor->header.w;
++    int photo_h = descriptor->header.h;
++    const uint8_t* photo_data = descriptor->data;
++
++    // The capture is bigger than the panel (GC2145: 800x600). Crop the central
++    // square and scale it to the panel so the photo is shown undistorted.
++    const int side = std::min(photo_w, photo_h);
++    const int out_w = std::min(width_, side);
++    const int out_h = std::min(height_, side);
++    // A new photo replaces the previous one; its buffer must not be leaked.
++    heap_caps_free(preview_scaled_);
++    preview_scaled_ = nullptr;
++    preview_image_.reset();
++    if (photo_w > width_ || photo_h > height_) {
++        // Crop the central square first: the scaler has no source stride
++        // parameter, so feeding it a sub-region of a wider image would make it
++        // read the rows of the full image as if they were no wider than the
++        // square, shifting every row (that showed up as a tripled photo).
++        uint8_t* cropped = nullptr;
++        if (side != photo_w || side != photo_h) {
++            cropped = static_cast<uint8_t*>(heap_caps_malloc(side * side * 2,
++                                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++            esp_imgfx_crop_cfg_t crop_cfg = {
++                .in_res =
++                    {
++                        .width = static_cast<int16_t>(photo_w),
++                        .height = static_cast<int16_t>(photo_h),
++                    },
++                .in_pixel_fmt = ESP_IMGFX_PIXEL_FMT_RGB565_LE,
++                .cropped_res =
++                    {
++                        .width = static_cast<int16_t>(side),
++                        .height = static_cast<int16_t>(side),
++                    },
++                .x_pos = static_cast<uint16_t>((photo_w - side) / 2),
++                .y_pos = static_cast<uint16_t>((photo_h - side) / 2),
++            };
++            esp_imgfx_crop_handle_t crop = nullptr;
++            esp_imgfx_data_t in = {
++                .data = const_cast<uint8_t*>(photo_data),
++                .data_len = static_cast<size_t>(photo_w * photo_h * 2),
++            };
++            esp_imgfx_data_t out = {
++                .data = cropped,
++                .data_len = static_cast<size_t>(side * side * 2),
++            };
++            if (cropped == nullptr || esp_imgfx_crop_open(&crop_cfg, &crop) != ESP_IMGFX_ERR_OK ||
++                crop == nullptr || esp_imgfx_crop_process(crop, &in, &out) != ESP_IMGFX_ERR_OK) {
++                ESP_LOGE(TAG, "Failed to crop the photo preview");
++                heap_caps_free(cropped);
++                if (crop != nullptr) {
++                    esp_imgfx_crop_close(crop);
++                }
++                HidePreview();
++                return;
++            }
++            esp_imgfx_crop_close(crop);
++            photo_data = cropped;
++        }
++
++        esp_imgfx_scale_cfg_t scale_cfg = {
++            .in_res =
++                {
++                    .width = static_cast<int16_t>(side),
++                    .height = static_cast<int16_t>(side),
++                },
++            .in_pixel_fmt = ESP_IMGFX_PIXEL_FMT_RGB565_LE,
++            .scale_res =
++                {
++                    .width = static_cast<int16_t>(out_w),
++                    .height = static_cast<int16_t>(out_h),
++                },
++            .filter_type = ESP_IMGFX_SCALE_FILTER_TYPE_BILINEAR,
++        };
++        esp_imgfx_scale_handle_t scale = nullptr;
++        esp_imgfx_data_t in = {
++            .data = const_cast<uint8_t*>(photo_data),
++            .data_len = static_cast<size_t>(side * side * 2),
++        };
++        esp_imgfx_data_t out = {
++            .data = static_cast<uint8_t*>(heap_caps_malloc(out_w * out_h * 2,
++                                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
++            .data_len = static_cast<size_t>(out_w * out_h * 2),
++        };
++        if (out.data == nullptr || esp_imgfx_scale_open(&scale_cfg, &scale) != ESP_IMGFX_ERR_OK ||
++            scale == nullptr || esp_imgfx_scale_process(scale, &in, &out) != ESP_IMGFX_ERR_OK) {
++            ESP_LOGE(TAG, "Failed to scale the photo preview");
++            heap_caps_free(out.data);
++            heap_caps_free(cropped);
++            if (scale != nullptr) {
++                esp_imgfx_scale_close(scale);
++            }
++            HidePreview();
++            return;
++        }
++        esp_imgfx_scale_close(scale);
++        heap_caps_free(cropped);
++        // The panel expects big-endian pixels (the emote engine is created with
++        // swap = true and draws source pixels as-is), but the capture path already
++        // swapped the photo to little-endian for JPEG upload, so swap it back.
++        auto* pixels = reinterpret_cast<uint16_t*>(out.data);
++        for (size_t i = 0; i < out.data_len / 2; i++) {
++            pixels[i] = __builtin_bswap16(pixels[i]);
++        }
++        photo_w = out_w;
++        photo_h = out_h;
++        photo_data = static_cast<const uint8_t*>(out.data);
++        preview_scaled_ = static_cast<uint8_t*>(out.data);
++    }
++
++    gfx_obj_t* obj = emote_get_obj_by_name(emote_handle_, kPreviewObject);
++    if (obj == nullptr) {
++        obj = emote_create_obj_by_type(emote_handle_, "image", kPreviewObject);
++    }
++    if (obj == nullptr || emote_lock(emote_handle_) != ESP_OK) {
++        ESP_LOGE(TAG, "Cannot show the photo preview");
++        heap_caps_free(preview_scaled_);
++        preview_scaled_ = nullptr;
++        return;
++    }
++    ESP_LOGI(TAG, "Showing photo preview %ux%u", static_cast<unsigned>(photo_w),
++             static_cast<unsigned>(photo_h));
++    gfx_obj_set_pos(obj, (width_ - photo_w) / 2, (height_ - photo_h) / 2);
++    // The engine reads a gfx_image_dsc_t, not an LVGL one: LV_COLOR_FORMAT_RGB565
++    // is 0x12 where the engine expects GFX_COLOR_FORMAT_RGB565 (0x04), so the
++    // header is rebuilt in the engine's own types with its magic and format.
++    preview_descriptor_ = {};
++    preview_descriptor_.header.magic = C_ARRAY_HEADER_MAGIC;
++    preview_descriptor_.header.cf = GFX_COLOR_FORMAT_RGB565;
++    preview_descriptor_.header.w = photo_w;
++    preview_descriptor_.header.h = photo_h;
++    preview_descriptor_.header.stride = photo_w * 2;
++    preview_descriptor_.data_size = static_cast<uint32_t>(photo_w * photo_h * 2);
++    preview_descriptor_.data = photo_data;
++    gfx_img_set_src(obj, &preview_descriptor_);
++    preview_image_ = std::move(image);
++    gfx_obj_set_visible(obj, true);
++    emote_notify_all_refresh(emote_handle_);
++    emote_unlock(emote_handle_);
++
++    preview_deadline_us_.store(esp_timer_get_time() + kPreviewDurationUs);
++    esp_timer_start_once(preview_timer_, kPreviewDurationUs);
++}
++
++void EmoteDisplay::OnPreviewTimeout(void* self) {
++    auto* display = static_cast<EmoteDisplay*>(self);
++    // A newer photo may have replaced the one this timeout was started for.
++    if (esp_timer_get_time() < display->preview_deadline_us_.load()) {
++        return;
++    }
++    display->HidePreview();
++}
++
++void EmoteDisplay::HidePreview() {
++    preview_deadline_us_.store(0);
++    if (emote_handle_ == nullptr) {
++        return;
++    }
++    gfx_obj_t* obj = emote_get_obj_by_name(emote_handle_, kPreviewObject);
++    if (obj == nullptr || emote_lock(emote_handle_) != ESP_OK) {
++        return;
++    }
++    std::unique_ptr<LvglImage> released;
++    released.swap(preview_image_);
++    uint8_t* scaled = preview_scaled_;
++    preview_scaled_ = nullptr;
++    gfx_obj_set_visible(obj, false);
++    gfx_img_set_src(obj, nullptr);
++    emote_notify_all_refresh(emote_handle_);
++    emote_unlock(emote_handle_);
++    heap_caps_free(scaled);
++}
++
+ bool EmoteDisplay::MountAssets(const char* partition_label) {
+     if (emote_handle_ == nullptr || partition_label == nullptr) {
+         return false;
+diff --git a/main/display/emote_display.h b/main/display/emote_display.h
+index f631764..5dc3e4d 100644
+--- a/main/display/emote_display.h
++++ b/main/display/emote_display.h
+@@ -2,10 +2,14 @@
+ 
+ #include <esp_lcd_panel_io.h>
+ #include <esp_lcd_panel_ops.h>
++#include <esp_timer.h>
++#include <atomic>
+ #include <memory>
+ #include <string>
++#include <vector>
+ #include "display.h"
+ #include "expression_emote.h"
++#include "gfx.h"
+ 
+ namespace emote {
+ 
+@@ -31,6 +35,7 @@ public:
+     virtual void UpdateStatusBar(bool update_all = false) override;
+     virtual void SetPowerSaveMode(bool on) override;
+     virtual void SetPreviewImage(const void* image);
++    virtual void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
+ 
+     bool StopAnimDialog();
+     virtual bool InsertAnimDialog(const char* emoji_name, uint32_t duration_ms) override;
+@@ -48,7 +53,17 @@ private:
+     virtual bool Lock(int timeout_ms = 0) override;
+     virtual void Unlock() override;
+ 
++    void HidePreview();
++    static void OnPreviewTimeout(void* self);
++
+     emote_handle_t emote_handle_ = nullptr;
++    const int width_;
++    const int height_;
++    esp_timer_handle_t preview_timer_ = nullptr;
++    std::atomic<int64_t> preview_deadline_us_{0};
++    std::unique_ptr<LvglImage> preview_image_;  // released once it is off screen
++    uint8_t* preview_scaled_ = nullptr;         // photo scaled down to the panel
++    gfx_image_dsc_t preview_descriptor_ = {};  // engine-side view of the photo
+ };
+ 
+ }  // namespace emote
+diff --git a/main/mcp_tools.cc b/main/mcp_tools.cc
+index a1e3ee7..c09efc4 100644
+--- a/main/mcp_tools.cc
++++ b/main/mcp_tools.cc
+@@ -292,7 +292,9 @@ void McpServer::AddCommonTools() {
+                     return false;
+                 });
+     }
++#endif
+ 
++    // Registered for every display type: the emote display previews photos too.
+     auto camera = board.GetCamera();
+     if (camera) {
+         AddTool("self.camera.take_photo",
+@@ -324,7 +326,6 @@ void McpServer::AddCommonTools() {
+                     return std::move(*result);
+                 });
+     }
+-#endif
+ 
+     if (McpTools::HasTavilyApiKey()) {
+         SetTavilyToolEnabled(*this, true);
+-- 
+2.55.0.windows.3
+

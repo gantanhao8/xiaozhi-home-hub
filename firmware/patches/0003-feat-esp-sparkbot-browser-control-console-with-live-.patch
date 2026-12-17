@@ -1,0 +1,730 @@
+From 36dd8239940e3fe70530631758d34bef1b6fbd79 Mon Sep 17 00:00:00 2001
+From: gantanhao8 <1162006496@qq.com>
+Date: Sun, 13 Dec 2026 10:59:07 +0800
+Subject: [PATCH 3/6] feat(esp-sparkbot): browser control console with live
+ camera stream
+
+- WebControlConsole (board-local): serves an embedded single-page
+  console on port 8080 - MJPEG live stream (/stream), one-shot JPEG
+  (/snapshot) and a WebSocket (/ws) that feeds straight into
+  McpServer::ParseMessage, so the page drives the same tools the
+  voice assistant has (drive, dance, lights, wander, take_photo).
+  MCP requests are legacy-framed (jsonrpc 2.0, no protocolVersion),
+  the same path the cloud uses for tools/call; responses are sent
+  synchronously, which ParseMessage guarantees.
+- Camera: new optional virtual CaptureJpegFrame(out_len); EspVideo
+  implements it on the proven Explain() encode path (dedicated thread
+  + JPEG queue + PSRAM chunks), keeping the ~8 KB encoder stack off
+  the HTTP server task. Other boards inherit a default nullptr.
+- esp-sparkbot config: CONFIG_HTTPD_WS_SUPPORT=y (otto-robot parity).
+---
+ main/boards/common/camera.h                   |   9 +
+ main/boards/common/esp_video.cc               |  81 +++++
+ main/boards/common/esp_video.h                |   1 +
+ .../boards/espressif/esp-sparkbot/config.json |   1 +
+ .../esp-sparkbot/esp_sparkbot_board.cc        | 151 +++++++++-
+ .../esp-sparkbot/web_control_console.cc       | 278 ++++++++++++++++++
+ .../esp-sparkbot/web_control_console.h        |  40 +++
+ 7 files changed, 551 insertions(+), 10 deletions(-)
+ create mode 100644 main/boards/espressif/esp-sparkbot/web_control_console.cc
+ create mode 100644 main/boards/espressif/esp-sparkbot/web_control_console.h
+
+diff --git a/main/boards/common/camera.h b/main/boards/common/camera.h
+index 1ff634e..3dbcfec 100644
+--- a/main/boards/common/camera.h
++++ b/main/boards/common/camera.h
+@@ -1,6 +1,8 @@
+ #ifndef CAMERA_H
+ #define CAMERA_H
+ 
++#include <cstddef>
++#include <cstdint>
+ #include <expected>
+ #include <string>
+ 
+@@ -17,6 +19,13 @@ public:
+     virtual std::expected<std::string, std::string> Explain(const std::string& question,
+                                                             const std::string& url,
+                                                             const std::string& token) = 0;
++    // Captures a fresh frame and returns it as one owned JPEG buffer, or
++    // nullptr when this camera cannot produce one. The caller frees the
++    // buffer with free()/heap_caps_free(). Default: not supported.
++    virtual uint8_t* CaptureJpegFrame(size_t* out_len) {
++        (void)out_len;
++        return nullptr;
++    }
+ };
+ 
+ #endif  // CAMERA_H
+diff --git a/main/boards/common/esp_video.cc b/main/boards/common/esp_video.cc
+index f08f412..36fe402 100644
+--- a/main/boards/common/esp_video.cc
++++ b/main/boards/common/esp_video.cc
+@@ -1104,3 +1104,84 @@ std::expected<std::string, std::string> EspVideo::Explain(const std::string& que
+         (int)frame_.len, (int)jpeg_size, (int)remain_stack_size, question.c_str(), result.c_str());
+     return result;
+ }
++
++uint8_t* EspVideo::CaptureJpegFrame(size_t* out_len) {
++    if (out_len == nullptr) {
++        return nullptr;
++    }
++    *out_len = 0;
++    if (!Capture()) {
++        return nullptr;
++    }
++
++    QueueHandle_t jpeg_queue = xQueueCreate(40, sizeof(JpegChunk));
++    if (jpeg_queue == nullptr) {
++        ESP_LOGE(TAG, "Failed to create JPEG queue");
++        return nullptr;
++    }
++
++    // Encode on a dedicated thread, exactly like Explain(): the optimized
++    // encoder needs about 8 KB of stack, which callers such as the web
++    // console's HTTP task cannot spare.
++    encoder_thread_ = std::thread([this, jpeg_queue]() {
++        uint16_t w = frame_.width ? frame_.width : 320;
++        uint16_t h = frame_.height ? frame_.height : 240;
++        bool ok = image_to_jpeg_cb(
++            frame_.data, frame_.len, w, h, frame_.format, 70,
++            [](void* arg, size_t index, const void* data, size_t len) -> size_t {
++                auto jpeg_queue = static_cast<QueueHandle_t>(arg);
++                JpegChunk chunk = {.data = nullptr, .len = 0};
++                if (index == 0 && data != nullptr && len > 0) {
++                    chunk.data = (uint8_t*)heap_caps_aligned_alloc(
++                        16, len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++                    if (chunk.data != nullptr) {
++                        memcpy(chunk.data, data, len);
++                        chunk.len = len;
++                    }
++                }
++                xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
++                return len;
++            },
++            jpeg_queue);
++        if (!ok) {
++            JpegChunk chunk = {.data = nullptr, .len = 0};
++            xQueueSend(jpeg_queue, &chunk, portMAX_DELAY);
++        }
++    });
++
++    // Collect the chunks into one JPEG buffer in PSRAM.
++    uint8_t* jpeg = nullptr;
++    size_t total = 0;
++    bool failed = false;
++    while (true) {
++        JpegChunk chunk;
++        if (xQueueReceive(jpeg_queue, &chunk, portMAX_DELAY) != pdPASS) {
++            failed = true;
++            break;
++        }
++        if (chunk.data == nullptr) {  // terminator: encoder is done
++            break;
++        }
++        uint8_t* grown = (uint8_t*)heap_caps_realloc(jpeg, total + chunk.len,
++                                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++        if (grown == nullptr) {
++            heap_caps_free(chunk.data);
++            failed = true;
++            break;
++        }
++        jpeg = grown;
++        memcpy(jpeg + total, chunk.data, chunk.len);
++        total += chunk.len;
++        heap_caps_free(chunk.data);
++    }
++    encoder_thread_.join();
++    vQueueDelete(jpeg_queue);
++
++    if (failed || total == 0) {
++        heap_caps_free(jpeg);
++        ESP_LOGE(TAG, "CaptureJpegFrame failed (failed=%d, total=%d)", failed, (int)total);
++        return nullptr;
++    }
++    *out_len = total;
++    return jpeg;
++}
+diff --git a/main/boards/common/esp_video.h b/main/boards/common/esp_video.h
+index 0ffcdce..0537571 100644
+--- a/main/boards/common/esp_video.h
++++ b/main/boards/common/esp_video.h
+@@ -68,4 +68,5 @@ public:
+     std::expected<std::string, std::string> Explain(const std::string& question,
+                                                     const std::string& url,
+                                                     const std::string& token) override;
++    uint8_t* CaptureJpegFrame(size_t* out_len) override;
+ };
+diff --git a/main/boards/espressif/esp-sparkbot/config.json b/main/boards/espressif/esp-sparkbot/config.json
+index eef92ae..87d4e35 100644
+--- a/main/boards/espressif/esp-sparkbot/config.json
++++ b/main/boards/espressif/esp-sparkbot/config.json
+@@ -14,6 +14,7 @@
+                 "CONFIG_CAMERA_GC2145_DVP_RGB565_BE_800X600_20FPS=y",
+                 "CONFIG_CAMERA_GC2145_DVP_DEFAULT_FMT_RGB565_BE_800X600_20FPS=y",
+                 "CONFIG_XIAOZHI_ENABLE_CAMERA_ENDIANNESS_SWAP=y",
++                "CONFIG_HTTPD_WS_SUPPORT=y",
+                 "CONFIG_MMAP_FILE_NAME_LENGTH=32"
+             ]
+         }
+diff --git a/main/boards/espressif/esp-sparkbot/esp_sparkbot_board.cc b/main/boards/espressif/esp-sparkbot/esp_sparkbot_board.cc
+index 31a4319..6a9d748 100644
+--- a/main/boards/espressif/esp-sparkbot/esp_sparkbot_board.cc
++++ b/main/boards/espressif/esp-sparkbot/esp_sparkbot_board.cc
+@@ -26,15 +26,17 @@
+ #include <freertos/task.h>
+ 
+ #include "esp_video.h"
++#include "web_control_console.h"
+ #include "xiaokui_greetings.h"
+ 
+ #define TAG "esp_sparkbot"
+ 
+ // The replica carries a motion chip at 0x68 on the shared bus (the official
+-// SparkBot's BMI270 sits at 0x70 and is absent here). The exact part is
+-// unknown, so it is identified read-only first and only a positive WHO_AM_I
+-// match triggers any register write; the first samples must also look like
+-// gravity, otherwise the driver backs off and pickup detection stays off.
++// SparkBot's BMI270 would answer at 0x68 with CHIP_ID 0x24; this one does
++// not). The exact part is unknown, so it is identified read-only first and
++// only a positive WHO_AM_I match triggers any register write; the first
++// samples must also look like gravity, otherwise the driver backs off and
++// pickup detection stays off.
+ namespace Imu {
+ 
+ enum class Kind { None, Qmi8658A, Mpu };
+@@ -60,6 +62,49 @@ static void Deinitialize() {
+     kind = Kind::None;
+ }
+ 
++// Diagnostic: dump the whole read-only register map. Comparing two dumps
++// taken at different orientations reveals which registers hold live
++// accelerometer data - without needing the part's name or its datasheet.
++static void DumpRegs() {
++    if (dev == nullptr) {
++        return;
++    }
++    for (uint8_t row = 0; row < 16; row++) {
++        const uint8_t base = row * 16;
++        uint8_t value = 0;
++        std::string hex;
++        char cell[8];
++        for (int i = 0; i < 16; i++) {
++            if (Read(base + i, &value, 1) == ESP_OK) {
++                snprintf(cell, sizeof(cell), "%02X ", value);
++            } else {
++                snprintf(cell, sizeof(cell), "ER ");
++            }
++            hex += cell;
++        }
++        ESP_LOGW(TAG, "IMU regs 0x%02X: %s", base, hex.c_str());
++    }
++}
++
++bool Connected() { return dev != nullptr; }
++
++// Reads the whole 0x00-0xFF map into out. Bytes whose read fails keep the
++// previous value, so a bus glitch never masquerades as a register change.
++static bool ReadAll(uint8_t* out) {
++    if (dev == nullptr) {
++        return false;
++    }
++    bool any_ok = false;
++    for (uint16_t reg = 0; reg <= 0xFF; reg++) {
++        uint8_t value = 0;
++        if (Read(static_cast<uint8_t>(reg), &value, 1) == ESP_OK) {
++            out[reg] = value;
++            any_ok = true;
++        }
++    }
++    return any_ok;
++}
++
+ // Returns milligravity on each axis, sign included.
+ static bool ReadAccelMg(int& x, int& y, int& z) {
+     if (dev == nullptr) {
+@@ -144,8 +189,19 @@ static void Initialize(i2c_master_bus_handle_t bus) {
+             }
+             ESP_LOGW(TAG, "QMI8658A init produced implausible data");
+         }
++    } else if (qmi_id == 0x27) {
++        // Diagnostic build: the chip at 0x68 answers 0x27 at register 0x00,
++        // which matches no supported part (BMI270 = 0x24 at 0x00, QMI8658A =
++        // 0x05, MPU family = 0x75 register). Keep the handle open so the boot
++        // button can dump the register map at other orientations; no register
++        // is written. The base sent no spontaneous UART events either, so the
++        // pickup trigger has to come from this chip eventually.
++        DumpRegs();
++        return;
+     } else {
+         ESP_LOGW(TAG, "Unknown IMU at 0x68: pickup detection disabled");
++        Deinitialize();
++        return;
+     }
+     Deinitialize();
+ }
+@@ -181,6 +237,7 @@ private:
+     Display* display_;
+     EspVideo* camera_ = nullptr;
+     light_mode_t light_mode_ = LIGHT_MODE_ALWAYS_ON;
++    WebControlConsole* console_ = nullptr;
+ 
+     // Chassis actions run one after another on their own task: the model issues
+     // several tool calls within milliseconds, and each command used to overwrite
+@@ -485,6 +542,19 @@ private:
+         }
+     }
+ 
++    // Plays one random greeting line without touching the audio path further.
++    // Returns the clip's duration (ms) so a caller can wait before reusing
++    // the audio path.
++    uint32_t PlayGreetingLine() {
++        auto& app = Application::GetInstance();
++        constexpr size_t kGreetingCount =
++            sizeof(xiaokui::kGreetings) / sizeof(xiaokui::kGreetings[0]);
++        const auto& greeting = xiaokui::kGreetings[esp_random() % kGreetingCount];
++        app.PlaySound(
++            std::string_view(reinterpret_cast<const char*>(greeting.data), greeting.size));
++        return greeting.play_ms;
++    }
++
+     // Plays a random greeting and then opens the microphone, so the owner
+     // answering the line lands straight in a real conversation.
+     void Greet() {
+@@ -493,15 +563,11 @@ private:
+             return;
+         }
+         if (app.GetDeviceState() == kDeviceStateIdle) {
+-            constexpr size_t kGreetingCount =
+-                sizeof(xiaokui::kGreetings) / sizeof(xiaokui::kGreetings[0]);
+-            const auto& greeting = xiaokui::kGreetings[esp_random() % kGreetingCount];
+             ESP_LOGI(TAG, "Picked up: greeting the owner");
+-            app.PlaySound(
+-                std::string_view(reinterpret_cast<const char*>(greeting.data), greeting.size));
++            const uint32_t play_ms = PlayGreetingLine();
+             // Let the line finish before touching the audio path again:
+             // enabling voice processing resets the decoder mid-playback.
+-            vTaskDelay(pdMS_TO_TICKS(greeting.play_ms));
++            vTaskDelay(pdMS_TO_TICKS(play_ms));
+             if (app.GetDeviceState() == kDeviceStateIdle) {
+                 app.StartListening();
+             }
+@@ -511,6 +577,52 @@ private:
+ 
+     void InitializeBehavior() {
+         xTaskCreate(BehaviorTaskTrampoline, "sparkbot_behavior", 4096, this, 3, nullptr);
++        // Diagnostic (remove once the 0x68 part is identified): diff-scan the
++        // unknown chip's registers for live data. The owner tilts and shakes
++        // the robot during the window; any byte that tracks the motion is an
++        // accelerometer output, whatever the part's name is.
++        if (Imu::Connected() && Imu::kind == Imu::Kind::None) {
++            xTaskCreate(ImuDiffScanTask, "imu_diffscan", 4096, nullptr, 2, nullptr);
++        }
++    }
++
++    static void ImuDiffScanTask(void* /*arg*/) {
++        static uint8_t prev[256];
++        static uint8_t cur[256];
++        if (!Imu::ReadAll(prev)) {
++            ESP_LOGW(TAG, "IMU diff-scan: first read failed");
++            vTaskDelete(nullptr);
++            return;
++        }
++        ESP_LOGW(TAG, "IMU diff-scan: 5-minute window open, tilt the robot");
++        const TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(300000);
++        int log_budget = 200;
++        while ((int32_t)(until - xTaskGetTickCount()) > 0) {
++            vTaskDelay(pdMS_TO_TICKS(500));
++            if (!Imu::ReadAll(cur)) {
++                continue;
++            }
++            std::string changes;
++            char cell[16];
++            int extra = 0;
++            for (uint16_t reg = 0; reg <= 0xFF; reg++) {
++                if (cur[reg] != prev[reg]) {
++                    if (changes.size() < 100) {
++                        snprintf(cell, sizeof(cell), "%02X:%02X>%02X ", reg, prev[reg], cur[reg]);
++                        changes += cell;
++                    } else {
++                        extra++;
++                    }
++                }
++            }
++            if (!changes.empty() && log_budget > 0) {
++                log_budget--;
++                ESP_LOGW(TAG, "IMU d %s%s", changes.c_str(), extra > 0 ? "(more)" : "");
++            }
++            memcpy(prev, cur, sizeof(prev));
++        }
++        ESP_LOGW(TAG, "IMU diff-scan done");
++        vTaskDelete(nullptr);
+     }
+ 
+     static void BehaviorTaskTrampoline(void* arg) {
+@@ -552,6 +664,12 @@ private:
+                     static_cast<uint32_t>(auto_wander_minutes_.load()) * 60 * kTicksPerSecond) {
+                 idle_ticks = 0;
+                 if (state == kDeviceStateIdle) {
++                    // Proactive greeting: the robot strolls over and says a
++                    // line unprompted. Pickup-based greeting (with the
++                    // microphone) will join here once the unknown 0x68 part
++                    // is identified and driven.
++                    ESP_LOGI(TAG, "Auto wander: greeting the owner");
++                    PlayGreetingLine();
+                     StartWander();
+                 }
+             }
+@@ -766,6 +884,19 @@ public:
+     }
+ 
+     virtual Camera* GetCamera() override { return camera_; }
++
++    void StartNetwork() override {
++        WifiBoard::StartNetwork();
++        vTaskDelay(pdMS_TO_TICKS(1000));
++        // Web console (control page + camera stream + MCP over WebSocket).
++        // Started right after the network task is spawned, mirroring the
++        // proven otto-robot timing; the HTTP server simply waits for WiFi.
++        console_ = new WebControlConsole();
++        if (!console_->Start(8080)) {
++            delete console_;
++            console_ = nullptr;
++        }
++    }
+ };
+ 
+ DECLARE_BOARD(EspSparkBot);
+diff --git a/main/boards/espressif/esp-sparkbot/web_control_console.cc b/main/boards/espressif/esp-sparkbot/web_control_console.cc
+new file mode 100644
+index 0000000..aa4eb1b
+--- /dev/null
++++ b/main/boards/espressif/esp-sparkbot/web_control_console.cc
+@@ -0,0 +1,278 @@
++#include "web_control_console.h"
++
++#include "board.h"
++#include "camera.h"
++#include "mcp_server.h"
++
++#include <esp_log.h>
++#include <esp_timer.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++
++#include <sys/param.h>
++#include <cstring>
++
++// The console page: a single HTML file kept in one C string so the whole
++// console lives in the board directory and never touches core code.
++// The page assumes it is served by this same server (same-origin WebSocket).
++//
++// MCP framing note: McpServer::ParseMessage requires {"jsonrpc":"2.0",
++// "method":...,"params":...,"id":...}; without a protocolVersion field the
++// request takes the legacy path, which is the same one the cloud uses for
++// tools/call. The wrapper {"type":"mcp","payload":{...}} matches how the
++// WebSocket transport delivers MCP to the application.
++static const char kConsolePage[] = R"HTML(<!DOCTYPE html>
++<html lang="zh">
++<head>
++<meta charset="utf-8">
++<meta name="viewport" content="width=device-width, initial-scale=1">
++<title>Xiaokui Console</title>
++<style>
++  :root { color-scheme: dark; }
++  body { margin:0; font-family: system-ui, sans-serif; background:#10141c; color:#e8ecf4;
++         display:flex; flex-direction:column; align-items:center; padding:12px; gap:12px; }
++  h1 { font-size:18px; margin:4px 0 0; }
++  .stream { width:min(94vw, 420px); aspect-ratio:4/3; background:#000; border-radius:12px;
++            display:flex; align-items:center; justify-content:center; overflow:hidden; }
++  .stream img { width:100%; height:100%; object-fit:contain; }
++  .pad { display:grid; grid-template-columns:repeat(3, 72px); grid-gap:10px; }
++  .pad button, .tools button { height:56px; font-size:20px; border:0; border-radius:12px;
++        background:#242c3a; color:#e8ecf4; }
++  .pad button:active { background:#3a4f79; }
++  .tools { display:flex; flex-wrap:wrap; gap:10px; justify-content:center; }
++  .tools button { flex:0 0 auto; padding:0 14px; font-size:15px; }
++  #log { width:min(94vw, 420px); height:110px; overflow-y:auto; font-size:12px;
++         background:#0a0e15; border-radius:10px; padding:8px; color:#9fb0c8; }
++</style>
++</head>
++<body>
++<h1>Xiaokui Console</h1>
++<div class="stream"><img id="video" alt="video"></div>
++<div class="pad">
++  <span></span><button onclick="go('forward')">&#9650;</button><span></span>
++  <button onclick="go('left')">&#9664;</button>
++  <button onclick="go('stop')">&#9632;</button>
++  <button onclick="go('right')">&#9654;</button>
++  <span></span><button onclick="go('back')">&#9660;</button><span></span>
++</div>
++<div class="tools">
++  <button onclick="video()">&#128249; 视频</button>
++  <button onclick="photo()">&#128247; 拍一张</button>
++  <button onclick="call('self.chassis.dance')">跳舞</button>
++  <button onclick="call('self.chassis.wander')">溜达</button>
++  <button onclick="call('self.camera.take_photo',{question:'看看周围有什么'})">AI看</button>
++  <button onclick="light()">灯效</button>
++  <button onclick="call('self.chassis.stop')">停</button>
++</div>
++<div id="log"></div>
++<script>
++const log = m => { const d=document.getElementById('log');
++  d.innerHTML += `<div>${m}</div>`; d.scrollTop = d.scrollHeight; };
++let seq = 0;
++function call(name, args = {}) {
++  const payload = { jsonrpc:'2.0', method:'tools/call',
++                    params:{ name: name, arguments: args }, id: ++seq };
++  ws.send(JSON.stringify({ type:'mcp', payload: payload }));
++  log(`-> ${name}`);
++}
++function go(dir) {
++  const map = { forward:'self.chassis.go_forward', back:'self.chassis.go_back',
++                left:'self.chassis.turn_left', right:'self.chassis.turn_right',
++                stop:'self.chassis.stop' };
++  call(map[dir]);
++}
++let lightMode = 2;
++function light() { call('self.chassis.switch_light_mode', {light_mode: lightMode}); lightMode = lightMode % 6 + 1; }
++const video = document.getElementById('video');
++function startStream() { video.src = '/stream'; }
++function video() { startStream(); log('video stream on'); }
++function photo() { video.src = '/snapshot?' + Date.now(); log('snapshot'); }
++let ws;
++function connect() {
++  ws = new WebSocket(`ws://${location.host}/ws`);
++  ws.onopen = () => { log('connected'); startStream(); };
++  ws.onclose = () => { log('reconnecting...'); setTimeout(connect, 2000); };
++  ws.onmessage = e => log('<- ' + e.data.slice(0, 140));
++}
++connect();
++</script>
++</body>
++</html>)HTML";
++
++static const char* TAG = "WebConsole";
++
++WebControlConsole::WebControlConsole() = default;
++
++WebControlConsole::~WebControlConsole() { Stop(); }
++
++namespace {
++
++// One JPEG frame via the camera's proven capture+encode path. The caller
++// frees the returned buffer. A video stream is nothing but this in a loop,
++// so the stream quality equals the photo quality.
++uint8_t* CaptureJpeg(size_t* out_len) {
++    auto camera = Board::GetInstance().GetCamera();
++    if (camera == nullptr) {
++        return nullptr;
++    }
++    return camera->CaptureJpegFrame(out_len);
++}
++
++esp_err_t SendJpeg(httpd_req_t* req, const uint8_t* data, size_t len) {
++    httpd_resp_set_type(req, "image/jpeg");
++    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
++    return httpd_resp_send(req, reinterpret_cast<const char*>(data), len);
++}
++
++}  // namespace
++
++esp_err_t WebControlConsole::PageHandler(httpd_req_t* req) {
++    httpd_resp_set_type(req, "text/html");
++    return httpd_resp_send(req, kConsolePage, strlen(kConsolePage));
++}
++
++esp_err_t WebControlConsole::SnapshotHandler(httpd_req_t* req) {
++    size_t len = 0;
++    uint8_t* jpeg = CaptureJpeg(&len);
++    if (jpeg == nullptr) {
++        httpd_resp_set_status(req, "503 Camera unavailable");
++        return httpd_resp_send(req, nullptr, 0);
++    }
++    const esp_err_t ret = SendJpeg(req, jpeg, len);
++    heap_caps_free(jpeg);
++    return ret;
++}
++
++esp_err_t WebControlConsole::StreamHandler(httpd_req_t* req) {
++    // MJPEG over multipart/x-mixed-replace: <img src="/stream"> just works in
++    // every browser. Capture takes a few hundred ms, so the loop keeps itself
++    // paced without extra delays. When the client goes away the chunk send
++    // fails and the handler returns; the HTTP server then closes the socket.
++    httpd_resp_set_type(req, "multipart/x-mixed-replace; boundary=frame");
++    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
++    static const char kBoundary[] = "\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ";
++    char header[64];
++    while (true) {
++        size_t len = 0;
++        uint8_t* jpeg = CaptureJpeg(&len);
++        if (jpeg != nullptr) {
++            snprintf(header, sizeof(header), "%s%zu\r\n\r\n", kBoundary, len);
++            if (httpd_resp_send_chunk(req, header, strlen(header)) != ESP_OK ||
++                httpd_resp_send_chunk(req, reinterpret_cast<const char*>(jpeg), len) != ESP_OK ||
++                httpd_resp_send_chunk(req, "\r\n", 2) != ESP_OK) {
++                heap_caps_free(jpeg);
++                return ESP_OK;  // client gone; abort without a final chunk
++            }
++            heap_caps_free(jpeg);
++        } else {
++            vTaskDelay(pdMS_TO_TICKS(500));  // camera busy or absent; retry slowly
++        }
++        vTaskDelay(pdMS_TO_TICKS(80));
++    }
++    return ESP_OK;
++}
++
++esp_err_t WebControlConsole::WsHandler(httpd_req_t* req) {
++    if (req->method == HTTP_GET) {
++        return ESP_OK;  // handshake completed
++    }
++    httpd_ws_frame_t pkt = {};
++    pkt.type = HTTPD_WS_TYPE_TEXT;
++    esp_err_t ret = httpd_ws_recv_frame(req, &pkt, 0);
++    if (ret != ESP_OK) {
++        return ret;
++    }
++    if (pkt.type == HTTPD_WS_TYPE_CLOSE) {
++        return httpd_ws_send_frame(req, &pkt);
++    }
++    if (pkt.type != HTTPD_WS_TYPE_TEXT) {
++        return ESP_OK;
++    }
++    if (pkt.len == 0 || pkt.len > 4096) {
++        return ESP_OK;
++    }
++    std::string message(pkt.len, '\0');
++    pkt.payload = reinterpret_cast<uint8_t*>(message.data());
++    ret = httpd_ws_recv_frame(req, &pkt, pkt.len);
++    if (ret != ESP_OK) {
++        return ret;
++    }
++    cJSON* root = cJSON_Parse(message.c_str());
++    if (root == nullptr) {
++        return ESP_OK;
++    }
++    // Accept both {"type":"mcp","payload":{...}} and a bare MCP request. The
++    // response sender is invoked synchronously inside ParseMessage, so using
++    // the request handle here is safe.
++    cJSON* payload = root;
++    cJSON* type = cJSON_GetObjectItem(root, "type");
++    if (cJSON_IsString(type) && strcmp(type->valuestring, "mcp") == 0) {
++        payload = cJSON_GetObjectItem(root, "payload");
++    }
++    if (payload != nullptr && cJSON_IsObject(payload)) {
++        auto sender = [req](const std::string& response) {
++            httpd_ws_frame_t out = {};
++            out.type = HTTPD_WS_TYPE_TEXT;
++            out.payload = reinterpret_cast<uint8_t*>(const_cast<char*>(response.c_str()));
++            out.len = response.size();
++            out.final = true;
++            httpd_ws_send_frame(req, &out);
++        };
++        McpServer::GetInstance().ParseMessage(payload, sender);
++    }
++    cJSON_Delete(root);
++    return ESP_OK;
++}
++
++bool WebControlConsole::Start(int port) {
++    if (server_ != nullptr) {
++        return true;
++    }
++    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
++    config.server_port = port;
++    config.ctrl_port = port + 1;
++    config.max_open_sockets = 4;  // page + stream + websocket + one spare
++    config.stack_size = 8192;
++
++    if (httpd_start(&server_, &config) != ESP_OK) {
++        ESP_LOGE(TAG, "Failed to start the HTTP server on port %d", port);
++        server_ = nullptr;
++        return false;
++    }
++
++    static const httpd_uri_t page = {.uri = "/",
++                                     .method = HTTP_GET,
++                                     .handler = PageHandler,
++                                     .user_ctx = nullptr,
++                                     .is_websocket = false};
++    static const httpd_uri_t snapshot = {.uri = "/snapshot",
++                                         .method = HTTP_GET,
++                                         .handler = SnapshotHandler,
++                                         .user_ctx = nullptr,
++                                         .is_websocket = false};
++    static const httpd_uri_t stream = {.uri = "/stream",
++                                       .method = HTTP_GET,
++                                       .handler = StreamHandler,
++                                       .user_ctx = nullptr,
++                                       .is_websocket = false};
++    static const httpd_uri_t ws = {.uri = "/ws",
++                                   .method = HTTP_GET,
++                                   .handler = WsHandler,
++                                   .user_ctx = nullptr,
++                                   .is_websocket = true};
++
++    httpd_register_uri_handler(server_, &page);
++    httpd_register_uri_handler(server_, &snapshot);
++    httpd_register_uri_handler(server_, &stream);
++    httpd_register_uri_handler(server_, &ws);
++
++    ESP_LOGI(TAG, "Console ready on http://<robot-ip>:%d", port);
++    return true;
++}
++
++void WebControlConsole::Stop() {
++    if (server_ != nullptr) {
++        httpd_stop(server_);
++        server_ = nullptr;
++    }
++}
+diff --git a/main/boards/espressif/esp-sparkbot/web_control_console.h b/main/boards/espressif/esp-sparkbot/web_control_console.h
+new file mode 100644
+index 0000000..4fd3f95
+--- /dev/null
++++ b/main/boards/espressif/esp-sparkbot/web_control_console.h
+@@ -0,0 +1,40 @@
++#ifndef WEB_CONTROL_CONSOLE_H
++#define WEB_CONTROL_CONSOLE_H
++
++// Xiaokui web console: a single-page control panel served by the robot.
++//
++//   GET  /            -> embedded HTML page (video pane + drive pad + tools)
++//   GET  /ws          -> WebSocket: JSON MCP messages in, tool responses out
++//   GET  /stream      -> MJPEG stream from the robot's camera
++//   GET  /snapshot    -> one JPEG frame (photo button)
++//
++// The WebSocket feeds straight into McpServer::ParseMessage, so the page can
++// use every tool the voice assistant has (drive, dance, lights, wander...).
++// The MJPEG path reuses the camera + JPEG encoder proven by take_photo.
++
++#include <esp_http_server.h>
++#include <cJSON.h>
++#include <cstdint>
++#include <string>
++
++class WebControlConsole {
++public:
++    WebControlConsole();
++    ~WebControlConsole();
++
++    // Starts the HTTP + WebSocket server. Returns false when the port is
++    // taken or the HTTP server cannot start (console stays off, robot runs).
++    bool Start(int port = 8080);
++    void Stop();
++
++private:
++    httpd_handle_t server_ = nullptr;
++    int active_ws_fd_ = -1;  // console is single-client: last handshake wins
++
++    static esp_err_t PageHandler(httpd_req_t* req);
++    static esp_err_t SnapshotHandler(httpd_req_t* req);
++    static esp_err_t StreamHandler(httpd_req_t* req);
++    static esp_err_t WsHandler(httpd_req_t* req);
++};
++
++#endif  // WEB_CONTROL_CONSOLE_H
+-- 
+2.55.0.windows.3
+

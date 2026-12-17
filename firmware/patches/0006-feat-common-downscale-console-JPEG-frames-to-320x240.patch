@@ -1,0 +1,105 @@
+From 09592151445aa0aafb94a675c88bd346b9f722ac Mon Sep 17 00:00:00 2001
+From: gantanhao8 <1162006496@qq.com>
+Date: Mon, 14 Dec 2026 10:50:12 +0800
+Subject: [PATCH 6/6] feat(common): downscale console JPEG frames to 320x240
+
+The web console streams over the robot's weak WiFi, where a full
+800x600 JPEG (~25 KB) every 1.2 s produced a very choppy stream and
+starved the voice path. CaptureJpegFrame now center-crops and scales
+RGB565 frames to 320x240 before encoding (the esp_imgfx pipeline the
+photo preview already uses), cutting per-frame size by about two
+thirds. Any crop/scale failure falls back to the full-size frame
+rather than failing the request; other formats pass through
+unchanged.
+---
+ main/boards/common/esp_video.cc | 67 +++++++++++++++++++++++++++++++++
+ 1 file changed, 67 insertions(+)
+
+diff --git a/main/boards/common/esp_video.cc b/main/boards/common/esp_video.cc
+index 36fe402..02b82d1 100644
+--- a/main/boards/common/esp_video.cc
++++ b/main/boards/common/esp_video.cc
+@@ -11,6 +11,8 @@
+ #include <cstring>
+ 
+ #include "esp_imgfx_color_convert.h"
++#include "esp_imgfx_crop.h"
++#include "esp_imgfx_scale.h"
+ #include "esp_video_device.h"
+ #include "esp_video_init.h"
+ #include "esp_video_ioctl.h"
+@@ -1114,6 +1116,71 @@ uint8_t* EspVideo::CaptureJpegFrame(size_t* out_len) {
+         return nullptr;
+     }
+ 
++    // Downscale before encoding for the console use case: the robot's WiFi
++    // cannot move a full 800x600 frame per second, and a 320x240 image is what
++    // the console pane displays anyway. Same crop-then-scale pipeline as the
++    // photo preview (the scaler has no source stride, so a center crop to a
++    // compact buffer comes first), then overwrite the frame in place.
++    if (frame_.format == V4L2_PIX_FMT_RGB565 && frame_.data != nullptr) {
++        const uint16_t src_w = frame_.width;
++        const uint16_t src_h = frame_.height;
++        const uint16_t side = MIN(src_w, src_h);
++        const uint16_t dst_w = 320;
++        const uint16_t dst_h = 240;
++        if (side > dst_w) {
++            uint8_t* cropped = (uint8_t*)heap_caps_malloc((size_t)side * side * 2,
++                                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++            esp_imgfx_crop_cfg_t crop_cfg = {
++                .in_res = {.width = (int16_t)src_w, .height = (int16_t)src_h},
++                .in_pixel_fmt = ESP_IMGFX_PIXEL_FMT_RGB565_LE,
++                .cropped_res = {.width = (int16_t)side, .height = (int16_t)side},
++                .x_pos = (uint16_t)((src_w - side) / 2),
++                .y_pos = (uint16_t)((src_h - side) / 2),
++            };
++            esp_imgfx_crop_handle_t crop = nullptr;
++            esp_imgfx_data_t in = {.data = frame_.data, .data_len = (size_t)src_w * src_h * 2};
++            esp_imgfx_data_t out = {.data = cropped, .data_len = (size_t)side * side * 2};
++            if (cropped == nullptr || esp_imgfx_crop_open(&crop_cfg, &crop) != ESP_IMGFX_ERR_OK ||
++                crop == nullptr || esp_imgfx_crop_process(crop, &in, &out) != ESP_IMGFX_ERR_OK) {
++                heap_caps_free(cropped);
++                if (crop != nullptr) {
++                    esp_imgfx_crop_close(crop);
++                }
++                // Fall through with the full-size frame rather than failing.
++            } else {
++                esp_imgfx_crop_close(crop);
++                esp_imgfx_scale_cfg_t scale_cfg = {
++                    .in_res = {.width = (int16_t)side, .height = (int16_t)side},
++                    .in_pixel_fmt = ESP_IMGFX_PIXEL_FMT_RGB565_LE,
++                    .scale_res = {.width = (int16_t)dst_w, .height = (int16_t)dst_h},
++                    .filter_type = ESP_IMGFX_SCALE_FILTER_TYPE_BILINEAR,
++                };
++                esp_imgfx_scale_handle_t scale = nullptr;
++                uint8_t* scaled = (uint8_t*)heap_caps_malloc((size_t)dst_w * dst_h * 2,
++                                                             MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++                esp_imgfx_data_t sin = {.data = cropped, .data_len = (size_t)side * side * 2};
++                esp_imgfx_data_t sout = {.data = scaled, .data_len = (size_t)dst_w * dst_h * 2};
++                if (scaled == nullptr ||
++                    esp_imgfx_scale_open(&scale_cfg, &scale) != ESP_IMGFX_ERR_OK ||
++                    scale == nullptr ||
++                    esp_imgfx_scale_process(scale, &sin, &sout) != ESP_IMGFX_ERR_OK) {
++                    heap_caps_free(scaled);
++                    if (scale != nullptr) {
++                        esp_imgfx_scale_close(scale);
++                    }
++                } else {
++                    esp_imgfx_scale_close(scale);
++                    heap_caps_free(frame_.data);
++                    frame_.data = scaled;
++                    frame_.len = (size_t)dst_w * dst_h * 2;
++                    frame_.width = dst_w;
++                    frame_.height = dst_h;
++                }
++                heap_caps_free(cropped);
++            }
++        }
++    }
++
+     QueueHandle_t jpeg_queue = xQueueCreate(40, sizeof(JpegChunk));
+     if (jpeg_queue == nullptr) {
+         ESP_LOGE(TAG, "Failed to create JPEG queue");
+-- 
+2.55.0.windows.3
+

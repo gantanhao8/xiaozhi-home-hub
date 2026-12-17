@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Credentials — never commit. These live OUTSIDE the repo; the entries below
+# are defense in depth in case copies are ever placed here.
+.env
+xiaomi_token.json
+midea_device.json
+otp_code.txt
+midea_pwd.txt
+
+# Local artifacts
+*.log
+serial_*.txt
+firmware_archives/
+_chrome_profile/

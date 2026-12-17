@@ -1,0 +1,134 @@
+From c834fdfc2977166b0d629b9fbf9e1b8d93e5a2fe Mon Sep 17 00:00:00 2001
+From: gantanhao8 <1162006496@qq.com>
+Date: Mon, 14 Dec 2026 10:28:04 +0800
+Subject: [PATCH 5/6] fix(esp-sparkbot): make the console stream safe for the
+ voice path
+
+Field report: with the console open on a phone, page loads started
+failing (httpd accept error 128 - socket pool exhausted) and voice
+conversations went unresponsive, which this robot had never shown
+before the console existed.
+
+Three causes, three fixes:
+- The page auto-started the MJPEG stream; ~25 KB every 1.2 s saturates
+  this unit's weak WiFi, starving the MQTT audio the voice path uses.
+  The page now opens with one still frame; streaming is opt-in via the
+  toggle button.
+- A stream client that closed the page (or locked the phone) left a
+  half-open socket that only died after the TCP retransmission
+  timeout, each one consuming one of only four server sockets. The
+  stream loop now probes the peer with recv(MSG_PEEK|MSG_DONTWAIT)
+  every iteration and returns the instant the peer has closed, plus a
+  hard 5-minute cap per stream; the socket pool grows to seven.
+- Frame pacing relaxed (capture time + 150 ms).
+---
+ .../esp-sparkbot/web_control_console.cc       | 50 ++++++++++++++-----
+ 1 file changed, 37 insertions(+), 13 deletions(-)
+
+diff --git a/main/boards/espressif/esp-sparkbot/web_control_console.cc b/main/boards/espressif/esp-sparkbot/web_control_console.cc
+index e2ea7ef..0ea1d97 100644
+--- a/main/boards/espressif/esp-sparkbot/web_control_console.cc
++++ b/main/boards/espressif/esp-sparkbot/web_control_console.cc
+@@ -10,6 +10,7 @@
+ #include <freertos/task.h>
+ 
+ #include <sys/param.h>
++#include <sys/socket.h>
+ #include <cstring>
+ 
+ // The console page: a single HTML file kept in one C string so the whole
+@@ -56,7 +57,7 @@ static const char kConsolePage[] = R"HTML(<!DOCTYPE html>
+   <span></span><button onclick="go('back')">&#9660;</button><span></span>
+ </div>
+ <div class="tools">
+-  <button onclick="video()">&#128249; 视频</button>
++  <button onclick="toggleStream()">&#128249; 视频开/关</button>
+   <button onclick="photo()">&#128247; 拍一张</button>
+   <button onclick="call('self.chassis.dance')">跳舞</button>
+   <button onclick="call('self.chassis.wander')">溜达</button>
+@@ -83,14 +84,26 @@ function go(dir) {
+ }
+ let lightMode = 2;
+ function light() { call('self.chassis.switch_light_mode', {light_mode: lightMode}); lightMode = lightMode % 6 + 1; }
+-const video = document.getElementById('video');
+-function startStream() { video.src = '/stream'; }
+-function video() { startStream(); log('video stream on'); }
+-function photo() { video.src = '/snapshot?' + Date.now(); log('snapshot'); }
++// Video economics on this robot: the MJPEG stream saturates its weak WiFi and
++// starves the voice path. So the page opens with one still frame and streams
++// only on explicit request (auto-stopped server-side after 5 minutes).
++const videoEl = document.getElementById('video');
++let streamOn = false;
++videoEl.src = '/snapshot';
++function toggleStream() {
++  streamOn = !streamOn;
++  videoEl.src = streamOn ? '/stream' : '/snapshot?' + Date.now();
++  log(streamOn ? '视频流已开（5分钟后自动停）' : '视频流已关');
++}
++function photo() {
++  streamOn = false;
++  videoEl.src = '/snapshot?' + Date.now();
++  log('刷新了一张');
++}
+ let ws;
+ function connect() {
+   ws = new WebSocket(`ws://${location.host}/ws`);
+-  ws.onopen = () => { log('connected'); startStream(); };
++  ws.onopen = () => { log('connected'); };
+   ws.onclose = () => { log('reconnecting...'); setTimeout(connect, 2000); };
+   ws.onmessage = e => log('<- ' + e.data.slice(0, 140));
+ }
+@@ -150,14 +163,25 @@ esp_err_t WebControlConsole::SnapshotHandler(httpd_req_t* req) {
+ 
+ esp_err_t WebControlConsole::StreamHandler(httpd_req_t* req) {
+     // MJPEG over multipart/x-mixed-replace: <img src="/stream"> just works in
+-    // every browser. Capture takes a few hundred ms, so the loop keeps itself
+-    // paced without extra delays. When the client goes away the chunk send
+-    // fails and the handler returns; the HTTP server then closes the socket.
++    // every browser. Three guards keep this robot's weak WiFi and its tiny
++    // socket pool safe from a stream client:
++    //   - a hard 5-minute cap, so no stream can wedge a socket forever;
++    //   - a zero-copy MSG_PEEK probe every iteration, so a client that closed
++    //     the page (or the phone that locked its screen) releases its socket
++    //     immediately instead of after the TCP retransmission timeout;
++    //   - a lazy frame rate - capture time plus 150 ms - because every frame
++    //     is ~25 KB over a link shared with the voice path.
++    const int fd = httpd_req_to_sockfd(req);
++    const TickType_t started = xTaskGetTickCount();
+     httpd_resp_set_type(req, "multipart/x-mixed-replace; boundary=frame");
+     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+     static const char kBoundary[] = "\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: ";
+     char header[64];
+-    while (true) {
++    while ((xTaskGetTickCount() - started) < pdMS_TO_TICKS(300000)) {
++        char probe = 0;
++        if (recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT) == 0) {
++            return ESP_OK;  // peer closed; the server releases the socket
++        }
+         size_t len = 0;
+         uint8_t* jpeg = CaptureJpeg(&len);
+         if (jpeg != nullptr) {
+@@ -172,9 +196,9 @@ esp_err_t WebControlConsole::StreamHandler(httpd_req_t* req) {
+         } else {
+             vTaskDelay(pdMS_TO_TICKS(500));  // camera busy or absent; retry slowly
+         }
+-        vTaskDelay(pdMS_TO_TICKS(80));
++        vTaskDelay(pdMS_TO_TICKS(150));
+     }
+-    return ESP_OK;
++    return ESP_OK;  // time cap reached; the client re-opens via the page button
+ }
+ 
+ esp_err_t WebControlConsole::WsHandler(httpd_req_t* req) {
+@@ -272,7 +296,7 @@ bool WebControlConsole::Start(int port) {
+     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+     config.server_port = port;
+     config.ctrl_port = port + 1;
+-    config.max_open_sockets = 4;  // page + stream + websocket + one spare
++    config.max_open_sockets = 7;  // page+ws+stream per console client, with headroom
+     config.stack_size = 8192;
+ 
+     if (httpd_start(&server_, &config) != ESP_OK) {
+-- 
+2.55.0.windows.3
+
